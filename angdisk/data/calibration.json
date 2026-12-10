@@ -1,0 +1,9 @@
+{
+  "dot": {
+    "nominal_pct": 6.0,
+    "brightening_min_pct": 5.2,
+    "brightening_max_pct": 6.8
+  },
+  "peak_angle_tol_deg": 1.0,
+  "expected_angle_deg": null
+}

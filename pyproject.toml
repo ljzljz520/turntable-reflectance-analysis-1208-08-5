@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "angdisk"
+version = "0.1.0"
+description = "转台反射片角度读数盘：按现场角标对齐正/反转扫描，校验整圈均值、停位差、反光点峰位与不可判区间"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24"]
+
+[project.scripts]
+angdisk = "angdisk.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["angdisk*"]
+
+[tool.setuptools.package-data]
+angdisk = ["data/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
