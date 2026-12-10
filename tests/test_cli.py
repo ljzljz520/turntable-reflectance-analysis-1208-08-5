@@ -86,3 +86,49 @@ def test_cli_replay():
     r = run_cli("replay", "--circles", "100", "--duration", "90", "--workers", "2")
     assert r.returncode == 0, r.stdout + r.stderr
     assert "首帧不变性 稳定" in r.stdout
+
+
+def test_cli_bias_pass_and_fail(tmp_path):
+    out = tmp_path / "bias"
+    r = run_cli("bias", "--runs", "100", "--out", str(out))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "通过，可上架" in r.stdout
+    report = json.loads((out / "bias_check.json").read_text(encoding="utf-8"))
+    assert abs(report["mean_bias_pct"]) <= 0.5
+    assert report["n_runs_per_direction"] == 100
+
+    r_bad = run_cli("bias", "--runs", "100", "--directional-gain", "0.8",
+                    "--out", str(tmp_path / "bias_bad"))
+    assert r_bad.returncode == 1
+    assert "未通过，禁止上架" in r_bad.stdout
+
+
+def test_cli_blind_trial(tmp_path):
+    out = tmp_path / "blind"
+    r = run_cli("blind", "--n", "30", "--out", str(out))
+    assert r.returncode == 0, r.stdout + r.stderr
+    trial = json.loads((out / "blind_trial.json").read_text(encoding="utf-8"))
+    assert trial["n_samples"] == 30
+    assert trial["all_match_photos"] is True
+    assert trial["n_pending"] >= 1
+
+
+def test_cli_shelve_reconciliation(tmp_path):
+    out = tmp_path / "shelving"
+    r = run_cli("shelve", "--out", str(out))
+    assert r.returncode == 0, r.stdout + r.stderr
+    payload = json.loads((out / "shelving.json").read_text(encoding="utf-8"))
+    result = payload["reconcile"]
+    assert result["n_pickable"] == 6
+    assert result["n_blocked"] == 4
+    assert any("待确认" in b["reason"] for b in result["blocked"])
+
+
+def test_cli_dispatch_parallel_latency(tmp_path):
+    out = tmp_path / "dispatch"
+    r = run_cli("dispatch", "--workers", "4", "--rounds", "10", "--out", str(out))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "反转次序同片同柜：是" in r.stdout
+    payload = json.loads((out / "dispatch.json").read_text(encoding="utf-8"))
+    assert payload["order_independent"] is True
+    assert payload["latency"]["p95_ms"] < 100.0

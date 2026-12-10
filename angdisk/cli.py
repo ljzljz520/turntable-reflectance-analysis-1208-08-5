@@ -9,10 +9,14 @@ from pathlib import Path
 import numpy as np
 
 from . import fixtures
+from .bias import BIAS_TOL_PCT, bias_check, synth_bias_batch
+from .dispatch import LATENCY_P95_LIMIT_MS, ShelfDispatcher, latency_benchmark
 from .model import Scan
+from .orientation import blind_trial
 from .replay import replay as run_replay
 from .report import build_report, write_html, write_json
 from .stops import load_builtin_stops, reference_mean, validate_stops
+from .warehouse import build_demo_scenario, check_in, reconcile
 
 
 def _cmd_stops(args) -> int:
@@ -146,6 +150,96 @@ def _cmd_replay(args) -> int:
     return 0 if r["elapsed_s"] < 1.0 else 1
 
 
+def _cmd_bias(args) -> int:
+    fwd, rev = synth_bias_batch(n_runs=args.runs,
+                                directional_gain_pct=args.directional_gain)
+    result = bias_check(fwd, rev, tol_pct=args.tol)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "bias_check.json").write_text(
+        json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"同块无角标对称片正/反方向各扫 {args.runs} 次："
+          f"左右反射差均值 {result['mean_bias_pct']:+.4f}%，"
+          f"标准差 {result['std_bias_pct']:.4f}%，"
+          f"最大绝对 {result['max_abs_bias_pct']:.4f}%（容差 ±{args.tol}%）")
+    print(f"结论：{'通过，可上架' if result['pass'] else '未通过，禁止上架'}")
+    print(f"报告：{out / 'bias_check.json'}")
+    return 0 if result["pass"] else 1
+
+
+def _cmd_blind(args) -> int:
+    trial = blind_trial(n=args.n)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "blind_trial.json").write_text(
+        json.dumps(trial, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"盲样 {trial['n_samples']} 片：确认 {trial['n_confirmed']} 片，"
+          f"待确认 {trial['n_pending']} 片；逐片与实摆照片吻合："
+          f"{'全部吻合' if trial['all_match_photos'] else '存在不符'}")
+    for c in trial["photo_checks"]:
+        if not c["match"]:
+            print(f"  不符：{c}")
+    print(f"结论：{'通过' if trial['pass'] else '未通过'} ｜ 报告：{out / 'blind_trial.json'}")
+    return 0 if trial["pass"] else 1
+
+
+def _cmd_shelve(args) -> int:
+    scenario = build_demo_scenario()
+    receipts = []
+    for req in scenario["requests"]:
+        r = check_in(req["scan"], req["bracket"], req["cell_id"], scenario["cabinet"],
+                     scenario["calib"], mirror=req["mirror"],
+                     symmetric_unmarked=req["symmetric_unmarked"],
+                     turntable_index_available=req["turntable_index_available"])
+        receipts.append({"sample_id": r.sample_id, "receipt": r.to_dict()})
+        mark = "签收" if r.signed else "拒收"
+        print(f"[{mark}] {r.sample_id} -> {r.cell_id}（{r.bracket_id}）：{r.reason}")
+    result = reconcile(receipts, scenario["old_records"], scenario["cabinet"])
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    payload = {"reconcile": result,
+               "receipts": [item["receipt"] for item in receipts]}
+    (out / "shelving.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"复核：实际可领上架件 {result['n_pickable']} 件，待确认/拒收 {result['n_blocked']} 件")
+    for e in result["pickable"]:
+        adj = "（柜位已调整）" if e["cell_adjusted"] else ""
+        print(f"  可领 {e['sample_id']}：{e['old_cell_id']} -> {e['current_cell_id']}{adj}")
+    print(f"报告：{out / 'shelving.json'}")
+    return 0
+
+
+def _cmd_dispatch(args) -> int:
+    scenario = build_demo_scenario()
+    sample_ids = [req["scan"].name for req in scenario["requests"]]
+    manifest = {req["scan"].name: req["cell_id"] for req in scenario["requests"]}
+    dispatcher = ShelfDispatcher(scenario["cabinet"], manifest)
+    forward = dispatcher.run_parallel(sample_ids, workers=args.workers)
+    reverse = ShelfDispatcher(type(scenario["cabinet"])(scenario["cabinet"].cells),
+                              manifest).run_parallel(list(reversed(sample_ids)),
+                                                     workers=args.workers)
+    order_independent = (
+        {e.sample_id: e.cell_id for e in forward}
+        == {e.sample_id: e.cell_id for e in reverse} == manifest)
+    stats = latency_benchmark(sample_ids,
+                              type(scenario["cabinet"])(scenario["cabinet"].cells),
+                              manifest, workers=args.workers, rounds=args.rounds)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "dispatch.json").write_text(
+        json.dumps({"latency": stats, "order_independent": order_independent,
+                    "assignment": manifest}, ensure_ascii=False, indent=2),
+        encoding="utf-8")
+    print(f"{args.workers} 人并行确认 {len(sample_ids)} 片："
+          f"反转次序同片同柜：{'是' if order_independent else '否'}")
+    print(f"延迟 P50 {stats['p50_ms']:.3f} ms ｜ P95 {stats['p95_ms']:.3f} ms "
+          f"（限 {LATENCY_P95_LIMIT_MS:.0f} ms）｜ P99 {stats['p99_ms']:.3f} ms ｜ "
+          f"最大 {stats['max_ms']:.3f} ms")
+    print(f"结论：{'通过' if stats['pass'] and order_independent else '未通过'}"
+          f" ｜ 报告：{out / 'dispatch.json'}")
+    return 0 if stats["pass"] and order_independent else 1
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="angdisk", description="转台反射片角度读数盘")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -177,6 +271,29 @@ def main(argv=None) -> int:
     p.add_argument("--fps", type=float, default=1000.0)
     p.add_argument("--workers", type=int, default=2)
     p.set_defaults(fn=_cmd_replay)
+
+    p = sub.add_parser("bias", help="扫描方向亮度偏移核查（同片正反各 100 次，均值 ±0.5%）")
+    p.add_argument("--runs", type=int, default=100)
+    p.add_argument("--tol", type=float, default=BIAS_TOL_PCT)
+    p.add_argument("--directional-gain", type=float, default=0.0,
+                   help="注入方向相关系统增益偏移 %%（演示超差用）")
+    p.add_argument("--out", default="angdisk_bias")
+    p.set_defaults(fn=_cmd_bias)
+
+    p = sub.add_parser("blind", help="盲样朝向逐片核对实摆照片（默认 30 片）")
+    p.add_argument("--n", type=int, default=30)
+    p.add_argument("--out", default="angdisk_blind")
+    p.set_defaults(fn=_cmd_blind)
+
+    p = sub.add_parser("shelve", help="缺角标+倒置支架现场签收并复核实际可领上架件")
+    p.add_argument("--out", default="angdisk_shelving")
+    p.set_defaults(fn=_cmd_shelve)
+
+    p = sub.add_parser("dispatch", help="4 人并行领架：次序无关 + P95 延迟基准")
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--rounds", type=int, default=20)
+    p.add_argument("--out", default="angdisk_dispatch")
+    p.set_defaults(fn=_cmd_dispatch)
 
     args = ap.parse_args(argv)
     return args.fn(args)

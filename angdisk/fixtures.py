@@ -22,6 +22,9 @@ SUPP_ZERO_COUNT = 42000.0      # 补测独立角标零位计数（与主角标�
 DOT_HEIGHT_PCT = 6.0
 DOT_SIGMA_DEG = 0.8
 
+POLISHED_LEVEL = 100.0       # 磨亮正面基底反射率
+MATTE_LEVEL = 75.0           # 哑背基底反射率（与正面差距远大于任何扫描方向偏移）
+
 MAX_HYSTERESIS_DEG = HYST_PHASE_DEG + 90.0  # 130°
 
 
@@ -109,3 +112,26 @@ def dot_calibration() -> dict:
         "peak_angle_tol_deg": 1.0,
         "expected_angle_deg": None,
     }
+
+
+# ---------------- 仓储环节：磨亮面 / 哑背面 / 镜面试样 ----------------
+
+def polished_face_profile(theta) -> np.ndarray:
+    """磨亮面轮廓：沿用均匀测试片谐波纹理，基底 100%（方向无关的物理面纹理）。"""
+    return profile_base(theta)
+
+
+def matte_face_profile(theta, level: float = MATTE_LEVEL) -> np.ndarray:
+    """哑背面轮廓：低反射基底 + 独立谐波纹理（与磨亮面明显不同，整圈均值为 level）。"""
+    t = np.deg2rad(np.asarray(theta, dtype=np.float64))
+    return level * (1.0 + 0.0020 * np.sin(2 * t + np.deg2rad(210.0))
+                    + 0.0015 * np.cos(3 * t + np.deg2rad(20.0)))
+
+
+def face_profile(theta, face: str, dot_angle_deg: float | None = None,
+                 dot_height_pct: float = DOT_HEIGHT_PCT):
+    """按物理面取轮廓：front 磨亮（可带反光标记），back 哑背且从不带反光标记。"""
+    base = polished_face_profile if face == "front" else matte_face_profile
+    if face == "front" and dot_angle_deg is not None:
+        return with_dot(base, dot_angle_deg, height_pct=dot_height_pct)(theta)
+    return base(theta)
